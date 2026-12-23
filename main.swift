@@ -1,8 +1,8 @@
 // LidAwake — 켜짐(☀︎)이면 뚜껑을 닫아도 Mac 이 잠들지 않는다 (pmset disablesleep + IOPM assertion).
 // 뚜껑 절전 해제는 root 가 필요: /etc/sudoers.d/lidawake 에 NOPASSWD 규칙이 있으면 프롬프트 없이, 없으면 관리자 암호 창.
 // 끄거나 종료하면 기본 절전으로 복원. (ponytail: 앱이 강제 종료되면 disablesleep 1 이 남는다 → `sudo pmset -a disablesleep 0`)
-// 상태가 바뀌는 경로는 셋뿐: 메뉴/재열기(더블클릭) 토글, URL, 타이머 만료. 화면을 강제로 끄는 건 덮개 닫힘과 "지금 화면 끄기" 메뉴뿐.
-// 어떤 경로로 켜든 기본 24시간 세션이며, URL(on) 이 올 때마다 마감이 다시 24시간 뒤로 밀린다 (이미 켜진 상태의 연장은 HUD 없이 조용히).
+// 상태가 바뀌는 경로는 셋뿐: 메뉴(토글·시간 지정)/재열기(더블클릭) 토글, URL, 타이머 만료. 화면을 강제로 끄는 건 덮개 닫힘과 "지금 화면 끄기" 메뉴뿐.
+// 메뉴 "시간 지정…" 으로 켜면 입력한 시간만큼, 그 밖에는 어떤 경로로 켜든 기본 24시간 세션이며, URL(on) 이 올 때마다 마감이 다시 24시간 뒤로 밀린다 (이미 켜진 상태의 연장은 HUD 없이 조용히).
 // 시스템 절전만 막는다 — 화면 절전·화면 보호기 차단은 Notchy 의 "깨어있게" 가 맡는다. 덮개가 닫히면 화면을 끈다(패널이 닫힌 채 켜져 있지 않게).
 // 덮개 변화는 IOPMrootDomain 의 IOKit 관심 알림으로 받는다 — 폴링 없음.
 // URL: lidawake://on?minutes=N → N분 뒤 자동 꺼짐 (minutes 없음·0 이하·숫자 아님 → 기본 1440분), lidawake://off → 즉시 끔, lidawake://toggle → 메뉴의 "잠들지 않기" 와 같은 토글 (앱이 꺼져 있으면 실행하며 켠다).
@@ -17,7 +17,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 
 let defaults = UserDefaults.standard
-let defaultMinutes: Double = 1440   // 어떤 경로로 켜든 기본 세션 길이 (24시간)
+let defaultMinutes: Double = 1440   // 시간을 지정하지 않았을 때의 세션 길이 (24시간)
 var assertionID: IOPMAssertionID = 0
 var isOn: Bool { assertionID != 0 }
 
@@ -129,6 +129,7 @@ func showHUD(_ text: String) {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let toggle = NSMenuItem(title: "", action: #selector(toggleTapped), keyEquivalent: "")
+    let custom = NSMenuItem(title: "시간 지정…", action: #selector(customTapped), keyEquivalent: "")
     let screenOff = NSMenuItem(title: "", action: #selector(screenOffTapped), keyEquivalent: "")
     var deadline: Date?
     var expiry: Timer?
@@ -144,8 +145,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         toggle.target = self
+        custom.target = self
         screenOff.target = self
         menu.addItem(toggle)
+        menu.addItem(custom)
         menu.addItem(screenOff)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "LidAwake 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -213,6 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let d else { defaults.removeObject(forKey: "deadline"); return }
         defaults.set(d.timeIntervalSince1970, forKey: "deadline")
         expiry = Timer.scheduledTimer(withTimeInterval: max(1, d.timeIntervalSinceNow), repeats: false) { [self] _ in turnOff(reason: "세션 만료") }
+        RunLoop.main.add(expiry!, forMode: .common)   // "시간 지정…" 대화상자가 열려 있어도 만료되게
     }
 
     func remainingText() -> String {
@@ -230,6 +234,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggleTapped() { isOn ? turnOff() : turnOn(minutes: defaultMinutes) }
+
+    /// 입력한 시간(소수 가능)만큼 지금부터 켠다. 이미 켜져 있으면 마감을 지금 기준으로 다시 잡는다.
+    @objc func customTapped() {
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        field.placeholderString = "예: 3 또는 1.5"
+        let alert = NSAlert()
+        alert.messageText = "몇 시간 동안 잠들지 않게 할까요?"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "켜기"); alert.addButton(withTitle: "취소")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let h = Double(field.stringValue.trimmingCharacters(in: .whitespaces)), h > 0, h <= 720 else {
+            showHUD("0 초과 720 이하 숫자만 가능"); return
+        }
+        let wasOn = isOn
+        turnOn(minutes: h * 60)
+        if wasOn { showHUD("☀︎ 시간 변경 · \(remainingText())") }
+    }
 
     /// 꺼져 있으면 켜고, 잠시 뒤 화면만 끈다 — 시스템은 깨어 있고 입력이 오면 화면은 다시 켜진다.
     @objc func screenOffTapped() {
