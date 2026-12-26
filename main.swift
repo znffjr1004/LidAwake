@@ -1,15 +1,16 @@
 // LidAwake — 켜짐(☀︎)이면 뚜껑을 닫아도 Mac 이 잠들지 않는다 (pmset disablesleep + IOPM assertion).
 // 뚜껑 절전 해제는 root 가 필요: /etc/sudoers.d/lidawake 에 NOPASSWD 규칙이 있으면 프롬프트 없이, 없으면 관리자 암호 창.
 // 끄거나 종료하면 기본 절전으로 복원. (ponytail: 앱이 강제 종료되면 disablesleep 1 이 남는다 → `sudo pmset -a disablesleep 0`)
-// 상태가 바뀌는 경로는 넷뿐: 메뉴(토글·시간 지정)/재열기(더블클릭) 토글, URL, 타이머 만료, 배터리 10% 이하. 화면을 강제로 끄는 건 덮개 닫힘과 "지금 화면 끄기" 메뉴뿐.
-// 메뉴 "시간 지정…" 으로 켜면 입력한 시간만큼, 그 밖에는 어떤 경로로 켜든 기본 24시간 세션이며, URL(on) 이 올 때마다 마감이 다시 24시간 뒤로 밀린다 (이미 켜진 상태의 연장은 HUD 없이 조용히).
+// 상태가 바뀌는 경로는 넷뿐: 메뉴(토글·시간 선택·연장)/재열기(더블클릭) 토글, URL, 타이머 만료, 배터리 10% 이하. 화면을 강제로 끄는 건 덮개 닫힘과 "지금 화면 끄기" 메뉴뿐.
+// 메뉴 "이 시간만큼 켜기"·"시간 지정…" 은 고른 시간만큼, 그 밖에는 어떤 경로로 켜든 기본 24시간 세션이며, URL(on) 이 올 때마다 마감이 다시 24시간 뒤로 밀린다 (이미 켜진 상태의 연장은 HUD 없이 조용히).
 // 시스템 절전만 막는다 — 화면 절전·화면 보호기 차단은 Notchy 의 "깨어있게" 가 맡는다. 덮개가 닫히면 화면을 끈다(패널이 닫힌 채 켜져 있지 않게).
 // 덮개 변화는 IOPMrootDomain 의 IOKit 관심 알림으로 받는다 — 폴링 없음.
-// URL: lidawake://on?minutes=N → N분 뒤 자동 꺼짐 (minutes 없음·0 이하·숫자 아님·inf → 기본 1440분, 최대 43200분), lidawake://off → 즉시 끔, lidawake://toggle → 메뉴의 "잠들지 않기" 와 같은 토글 (앱이 꺼져 있으면 실행하며 켠다).
+// URL: lidawake://on?minutes=N → N분 뒤 자동 꺼짐 (minutes 없음·0 이하·숫자 아님·inf → 기본 1440분, 최대 43200분), lidawake://off → 즉시 끔, lidawake://toggle → 메뉴의 "켜기/끄기" 와 같은 토글 (앱이 꺼져 있으면 실행하며 켠다).
 // 마감은 UserDefaults "deadline"(epoch 초) 로 노출: `defaults read local.roamer.LidAwake deadline`
+// 마감 10분 전에 "1시간 연장" 버튼이 있는 안내를 띄운다 (10분 이하 세션은 띄우지 않는다).
 // 배터리에서도 켜지지만 10% 이하가 되면 꺼진다. 이미 10% 이하일 때 사용자가 켠 세션은 유지한다 — 방전으로 강제 종료되면 disablesleep 1 이 남는다 (3행의 복구 명령).
 // 실행 시 disablesleep 이 1로 남아 있으면(이전 강제 종료 잔재) 0으로 되돌린다.
-// 뚜껑 절전 설정이 실패하거나 실제 값과 다르면 경고 아이콘과 "뚜껑 절전 다시 설정" 메뉴를 보인다.
+// 뚜껑 절전 설정이 실패하거나 실제 값과 다르면 경고 아이콘과 "덮개 절전 다시 설정" 메뉴를 보인다.
 // CLI: `--check` assertion 자체 검증, `--selftest` 순수 함수 검증 (PASS/FAIL), `--idle` 마지막 입력 후 경과 초, `--lid` 덮개 상태(closed/open), `--power` 전원(ac/battery).
 // 로그: ~/Library/Logs/LidAwake.log (켜짐/꺼짐/덮개 전이).
 import Cocoa
@@ -21,11 +22,47 @@ let defaults = UserDefaults.standard
 let defaultMinutes: Double = 1440   // 시간을 지정하지 않았을 때의 세션 길이 (24시간)
 let maxMinutes: Double = 43200   // 세션 최대 길이 (30일)
 let lowBattery = 10   // 이 잔량(%) 이하면 끈다
+let warnLead: Double = 600   // 마감 몇 초 전에 예고하는가
+let presets: [Double] = [30, 60, 180, 480, 1440]   // "이 시간만큼 켜기" (분)
+let onSymbol = "sun.max.fill", offSymbol = "moon.zzz.fill", warnSymbol = "exclamationmark.triangle.fill"
 var assertionID: IOPMAssertionID = 0
 var isOn: Bool { assertionID != 0 }
 
 /// 양수가 아니거나 유한하지 않으면 기본값, 너무 길면 상한.
 func clampMinutes(_ m: Double) -> Double { m.isFinite && m > 0 ? min(m, maxMinutes) : defaultMinutes }
+
+/// "3"·"1.5"·"1,5"(시간), "1:30", "90분"·"90m", "2시간 30분"·"2h 30m" 을 분으로. 해석할 수 없거나 0 이하·상한 초과면 nil.
+func parseMinutes(_ text: String) -> Double? {
+    let s = text.trimmingCharacters(in: .whitespaces).lowercased()
+    func num(_ x: Substring) -> Double { Double(x.replacing(",", with: ".")) ?? 0 }
+    let m: Double
+    if let r = s.wholeMatch(of: #/([0-9]+):([0-5][0-9])/#) { m = num(r.1) * 60 + num(r.2) }
+    else if let r = s.wholeMatch(of: #/([0-9]+)\s*(?:분|m)/#) { m = num(r.1) }
+    else if let r = s.wholeMatch(of: #/([0-9]+)\s*(?:시간|h)\s*([0-9]+)\s*(?:분|m)/#) { m = num(r.1) * 60 + num(r.2) }
+    else if let r = s.wholeMatch(of: #/([0-9]+(?:[.,][0-9]+)?)\s*(?:시간|h)?/#) { m = num(r.1) * 60 }
+    else { return nil }
+    return m > 0 && m <= maxMinutes ? m : nil
+}
+
+/// 분 단위로 올림한 길이. 예: "3시간", "1시간 30분", "45분".
+func durationText(seconds: Double) -> String {
+    let m = max(1, Int((seconds / 60).rounded(.up)))
+    return [m >= 60 ? "\(m / 60)시간" : nil, m % 60 > 0 ? "\(m % 60)분" : nil].compactMap { $0 }.joined(separator: " ")
+}
+
+func remainingText(seconds: Double) -> String { durationText(seconds: seconds) + " 남음" }
+
+/// 끝나는 시각. 예: "18:04까지", "내일 12:17까지", "12월 28일 12:17까지".
+func endText(_ d: Date, now: Date = Date()) -> String {
+    let c = Calendar.current, f = DateFormatter()
+    f.locale = Locale(identifier: "ko_KR")
+    switch c.dateComponents([.day], from: c.startOfDay(for: now), to: c.startOfDay(for: d)).day ?? 0 {
+    case 0: f.dateFormat = "HH:mm까지"
+    case 1: f.dateFormat = "내일 HH:mm까지"
+    default: f.dateFormat = "M월 d일 HH:mm까지"
+    }
+    return f.string(from: d)
+}
 
 /// 배터리 때문에 꺼야 하는가. forced 는 이미 잔량이 낮을 때 사용자가 켠 세션.
 func shouldStopForBattery(percent: Int?, onBattery: Bool, forced: Bool) -> Bool {
@@ -127,42 +164,111 @@ func hidIdleSeconds() -> Double? {
     return Double(ns) / 1_000_000_000
 }
 
+/// 앱이 활성 상태가 아니어도 첫 클릭에 눌리는 버튼.
+final class HUDButton: NSButton { override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true } }
+
 var hud: NSPanel?
-func showHUD(_ text: String) {
+/// 화면 가운데 잠깐 뜨는 안내. extend 면 "1시간 연장" 버튼을 붙인다.
+func showHUD(_ text: String, symbol: String, seconds: Double = 1.8, extend: Bool = false) {
     hud?.orderOut(nil)
-    let size = NSSize(width: 360, height: 84)
-    let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    panel.level = .statusBar
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = true
-    let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+    let icon = NSImageView()
+    icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    icon.symbolConfiguration = .init(pointSize: 22, weight: .medium)
+    icon.contentTintColor = symbol == warnSymbol ? .systemOrange : .labelColor
+    let label = NSTextField(labelWithString: text)
+    label.font = .systemFont(ofSize: 18, weight: .semibold)
+    let stack = NSStackView(views: [icon, label])
+    if extend {
+        let button = HUDButton(title: "1시간 연장", target: delegate, action: #selector(AppDelegate.extendTapped))
+        button.controlSize = .large
+        stack.addArrangedSubview(button)
+    }
+    stack.spacing = 12
+    stack.edgeInsets = NSEdgeInsets(top: 24, left: 28, bottom: 24, right: 28)
+    let bg = NSVisualEffectView()
     bg.material = .hudWindow
     bg.state = .active
     bg.wantsLayer = true
     bg.layer?.cornerRadius = 16
-    let label = NSTextField(labelWithString: text)
-    label.font = .systemFont(ofSize: 18, weight: .semibold)
-    label.alignment = .center
-    label.sizeToFit()
-    label.frame = NSRect(x: 0, y: (size.height - label.frame.height) / 2, width: size.width, height: label.frame.height)
-    bg.addSubview(label)
+    bg.addSubview(stack)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor), stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+                                 stack.topAnchor.constraint(equalTo: bg.topAnchor), stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)])
+    let panel = NSPanel(contentRect: NSRect(origin: .zero, size: stack.fittingSize),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.level = .statusBar
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]   // 어느 Space·전체 화면 앱 위에서도 보이게
+    panel.hidesOnDeactivate = false
+    panel.ignoresMouseEvents = !extend
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
     panel.contentView = bg
     panel.center()
+    let fade = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+    panel.alphaValue = 0
     panel.orderFrontRegardless()
+    NSAnimationContext.runAnimationGroup { $0.duration = fade; panel.animator().alphaValue = 1 }
     hud = panel
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { if hud === panel { panel.orderOut(nil); hud = nil } }
+    NSAccessibility.post(element: panel, notification: .announcementRequested,
+                         userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+        guard hud === panel else { return }
+        hud = nil
+        NSAnimationContext.runAnimationGroup({ $0.duration = fade; panel.animator().alphaValue = 0 }, completionHandler: { panel.orderOut(nil) })
+    }
+}
+
+/// "시간 지정…" 입력창. 입력할 때마다 끝나는 시각을 보여 주고, 해석할 수 없으면 "켜기"를 막는다.
+final class DurationPrompt: NSObject, NSTextFieldDelegate {
+    let alert = NSAlert()
+    let field = NSTextField(string: "")
+    let preview = NSTextField(labelWithString: "")
+
+    override init() {
+        super.init()
+        alert.messageText = "얼마 동안 잠들지 않게 할까요?"
+        alert.informativeText = "숫자만 쓰면 시간 단위입니다."
+        alert.addButton(withTitle: "켜기"); alert.addButton(withTitle: "취소")
+        field.placeholderString = "3"
+        field.setAccessibilityLabel("시간")
+        field.delegate = self
+        field.frame = NSRect(x: 0, y: 24, width: 260, height: 24)
+        preview.frame = NSRect(x: 0, y: 0, width: 260, height: 16)
+        preview.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 48))
+        box.addSubview(field); box.addSubview(preview)
+        alert.accessoryView = box
+        alert.window.initialFirstResponder = field
+        update()
+    }
+
+    func controlTextDidChange(_ n: Notification) { update() }
+
+    func update() {
+        let minutes = parseMinutes(field.stringValue), wrong = minutes == nil && !field.stringValue.isEmpty
+        alert.buttons[0].isEnabled = minutes != nil
+        preview.stringValue = minutes.map { "\(endText(Date().addingTimeInterval($0 * 60))) 켜 둡니다" } ?? "\(wrong ? "입력 확인:" : "예:") 3, 1.5, 1:30, 90분 (최대 720시간)"
+        preview.textColor = wrong ? .systemRed : .secondaryLabelColor
+    }
+
+    func run() -> Double? {
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn ? parseMinutes(field.stringValue) : nil
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let header = NSMenuItem.sectionHeader(title: "")
     let toggle = NSMenuItem(title: "", action: #selector(toggleTapped), keyEquivalent: "")
     let custom = NSMenuItem(title: "시간 지정…", action: #selector(customTapped), keyEquivalent: "")
-    let retry = NSMenuItem(title: "뚜껑 절전 다시 설정", action: #selector(retryTapped), keyEquivalent: "")
+    let retry = NSMenuItem(title: "덮개 절전 다시 설정", action: #selector(retryTapped), keyEquivalent: "")
+    let extend = NSMenuItem(title: "1시간 연장", action: #selector(extendTapped), keyEquivalent: "")
     let screenOff = NSMenuItem(title: "", action: #selector(screenOffTapped), keyEquivalent: "")
     var deadline: Date?
     var expiry: Timer?
+    var warning: Timer?
     var lidFailed = false   // 뚜껑 절전 설정이 isOn 과 어긋남
     var forced = false      // 잔량이 이미 낮을 때 사용자가 켠 세션
     var lidWasClosed = lidClosed()
@@ -176,15 +282,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         let menu = NSMenu()
         menu.delegate = self
-        toggle.target = self
-        retry.target = self
-        custom.target = self
-        screenOff.target = self
-        menu.addItem(toggle)
-        menu.addItem(retry)
-        menu.addItem(custom)
-        menu.addItem(screenOff)
-        menu.addItem(.separator())
+        let presetMenu = NSMenu()
+        for m in presets {
+            let i = NSMenuItem(title: durationText(seconds: m * 60), action: #selector(presetTapped(_:)), keyEquivalent: "")
+            i.target = self; i.tag = Int(m)
+            presetMenu.addItem(i)
+        }
+        let preset = NSMenuItem(title: "이 시간만큼 켜기", action: nil, keyEquivalent: "")
+        preset.submenu = presetMenu
+        for i in [toggle, retry, custom, extend, screenOff] { i.target = self }
+        for i in [header, toggle, retry, .separator(), preset, custom, extend, .separator(), screenOff, .separator()] { menu.addItem(i) }
         menu.addItem(NSMenuItem(title: "LidAwake 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
         if !isOn { defaults.removeObject(forKey: "deadline") }   // 이전 실행의 잔재 (URL 로 실행돼 이미 켜졌으면 방금 쓴 마감이다)
@@ -248,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("on minutes=\(minutes) lidClosed=\(lidClosed()) lid=\(!lidFailed) took=\(ms(since: start))")
         setDeadline(Date().addingTimeInterval(minutes * 60))
         refresh()
-        if !wasOn { showHUD(!lidFailed ? "☀︎ LidAwake 켜짐 · \(remainingText())" : "☀︎ 켜짐 · 뚜껑 절전은 못 막음 (권한 실패)") }   // 이미 켜진 세션의 연장(훅 URL)은 HUD 없이 조용히
+        if !wasOn { showHUD(lidFailed ? "켜졌지만 덮개를 닫으면 잠듭니다 (권한 실패)" : "켜짐 · \(endText(deadline!))", symbol: lidFailed ? warnSymbol : onSymbol) }   // 이미 켜진 세션의 연장(훅 URL)은 HUD 없이 조용히
     }
 
     func turnOff(reason: String = "기본 절전") {
@@ -258,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("off reason=\(reason) lid=\(!lidFailed) took=\(ms(since: start))")
         setDeadline(nil)
         refresh()
-        showHUD(lidFailed ? "꺼졌지만 뚜껑 절전 복원 실패" : "☾ LidAwake 꺼짐 · \(reason)")
+        showHUD(lidFailed ? "꺼졌지만 덮개 절전 복원 실패" : "꺼짐 · \(reason)", symbol: lidFailed ? warnSymbol : offSymbol)
     }
 
     func ms(since start: Date) -> Int { Int(Date().timeIntervalSince(start) * 1000) }
@@ -267,56 +374,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lidFailed = !setLidSleepDisabled(isOn)
         log("retry lid=\(!lidFailed)")
         refresh()
-        showHUD(lidFailed ? "뚜껑 절전 설정 실패 (권한 필요)" : "뚜껑 절전 설정 완료")
+        showHUD(lidFailed ? "덮개 절전 설정 실패 (권한 필요)" : "덮개 절전 설정 완료", symbol: lidFailed ? warnSymbol : isOn ? onSymbol : offSymbol)
     }
 
     func setDeadline(_ d: Date?) {
         deadline = d
         expiry?.invalidate(); expiry = nil
+        warning?.invalidate(); warning = nil
+        if hud?.ignoresMouseEvents == false { hud?.orderOut(nil); hud = nil }   // 마감이 바뀌면 떠 있던 예고는 틀린 말이 된다
         guard let d else { defaults.removeObject(forKey: "deadline"); return }
         defaults.set(d.timeIntervalSince1970, forKey: "deadline")
-        expiry = Timer.scheduledTimer(withTimeInterval: max(1, d.timeIntervalSinceNow), repeats: false) { [self] _ in turnOff(reason: "세션 만료") }
-        RunLoop.main.add(expiry!, forMode: .common)   // "시간 지정…" 대화상자가 열려 있어도 만료되게
+        expiry = timer(after: max(1, d.timeIntervalSinceNow)) { [self] in turnOff(reason: "세션 만료") }
+        let lead = d.timeIntervalSinceNow - warnLead
+        if lead > 0 { warning = timer(after: lead) { showHUD("\(Int(warnLead / 60))분 뒤 꺼집니다", symbol: "timer", seconds: 30, extend: true) } }
     }
 
-    func remainingText() -> String {
-        guard let d = deadline else { return "무기한" }
-        let s = max(0, Int(d.timeIntervalSinceNow))
-        return "\(s / 3600)시간 \(s % 3600 / 60)분 남음"
+    /// 메뉴나 "시간 지정…" 입력창이 열려 있어도 울리는 1회 타이머.
+    func timer(after seconds: Double, _ fire: @escaping () -> Void) -> Timer {
+        let t = Timer(timeInterval: seconds, repeats: false) { _ in fire() }
+        RunLoop.main.add(t, forMode: .common)
+        return t
+    }
+
+    /// 메뉴 머리글·도움말·VoiceOver 가 함께 쓰는 상태 문장.
+    var status: String {
+        let time = deadline.map { "\(endText($0)) · \(remainingText(seconds: $0.timeIntervalSinceNow))" } ?? ""
+        switch (isOn, lidFailed) {
+        case (true, false): return "켜짐: \(time)"
+        case (true, true): return "켜짐: \(time) · 덮개를 닫으면 잠듭니다"
+        case (false, false): return "꺼짐 — 덮개를 닫으면 잠듭니다"
+        case (false, true): return "꺼짐 — 덮개를 닫아도 잠들지 않습니다"
+        }
     }
 
     func refresh() {
-        toggle.state = isOn ? .on : .off
-        toggle.title = isOn ? "켜짐 · \(remainingText())" : "잠들지 않기"
-        screenOff.title = isOn ? "지금 화면 끄기" : "잠들지 않기 (지금 화면 끄기)"
+        header.title = status
+        toggle.title = isOn ? "끄기" : "켜기 (\(durationText(seconds: defaultMinutes * 60)))"
         retry.isHidden = !lidFailed
-        let symbol = lidFailed ? "exclamationmark.triangle.fill" : isOn ? "sun.max.fill" : "moon.zzz.fill"
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "LidAwake")
-        let state = isOn ? "켜짐 · \(remainingText())" : "꺼짐"
-        let detail = lidFailed ? (isOn ? " · 덮개를 닫으면 잠듭니다" : " · 덮개를 닫아도 잠들지 않습니다") : isOn ? "" : " (기본 절전)"
-        item.button?.toolTip = "LidAwake: \(state)\(detail)"
+        extend.isHidden = !isOn
+        screenOff.title = isOn ? "지금 화면 끄기" : "켜고 지금 화면 끄기"
+        item.button?.image = NSImage(systemSymbolName: lidFailed ? warnSymbol : isOn ? onSymbol : offSymbol, accessibilityDescription: "LidAwake \(status)")
+        item.button?.toolTip = "LidAwake \(status)"
     }
 
     @objc func toggleTapped() { isOn ? turnOff() : turnOn(minutes: defaultMinutes) }
 
-    /// 입력한 시간(소수 가능)만큼 지금부터 켠다. 이미 켜져 있으면 마감을 지금 기준으로 다시 잡는다.
-    @objc func customTapped() {
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
-        field.placeholderString = "예: 3 또는 1.5"
-        let alert = NSAlert()
-        alert.messageText = "몇 시간 동안 잠들지 않게 할까요?"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "켜기"); alert.addButton(withTitle: "취소")
-        alert.window.initialFirstResponder = field
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard let h = Double(field.stringValue.trimmingCharacters(in: .whitespaces)), h > 0, h <= 720 else {
-            showHUD("0 초과 720 이하 숫자만 가능"); return
-        }
+    /// 지금부터 그만큼 켠다. 이미 켜져 있으면 마감만 다시 잡고 알린다.
+    func setTime(minutes: Double) {
         let wasOn = isOn
-        turnOn(minutes: h * 60)
-        if wasOn { showHUD("☀︎ 시간 변경 · \(remainingText())") }
+        turnOn(minutes: minutes)
+        if wasOn { showHUD("시간 변경 · \(endText(deadline!))\(lidFailed ? " · 덮개를 닫으면 잠듭니다" : "")", symbol: lidFailed ? warnSymbol : onSymbol) }
     }
+
+    @objc func presetTapped(_ sender: NSMenuItem) { setTime(minutes: Double(sender.tag)) }
+    @objc func customTapped() { if let m = DurationPrompt().run() { setTime(minutes: m) } }
+    @objc func extendTapped() { if isOn, let d = deadline { setTime(minutes: d.timeIntervalSinceNow / 60 + 60) } }
 
     /// 꺼져 있으면 켜고, 잠시 뒤 화면만 끈다 — 시스템은 깨어 있고 입력이 오면 화면은 다시 켜진다.
     @objc func screenOffTapped() {
@@ -343,6 +455,19 @@ if CommandLine.arguments.contains("--selftest") {
     }
     for (p, battery, forced, want) in [(10, true, false, true), (11, true, false, false), (10, false, false, false), (5, true, true, false), (nil, true, false, false)] as [(Int?, Bool, Bool, Bool)] {
         expect("shouldStopForBattery_경계 \(String(describing: p))", shouldStopForBattery(percent: p, onBattery: battery, forced: forced), want)
+    }
+    for (text, want) in [("3", 180), ("1.5", 90), ("1,5", 90), ("1:30", 90), ("90분", 90), ("90m", 90), ("2시간", 120), ("2시간 30분", 150), (" 2h30m ", 150), ("720", 43200)] as [(String, Double)] {
+        expect("parseMinutes_허용형식_분으로변환 \(text)", parseMinutes(text), want)
+    }
+    for text in ["", " ", "abc", "0", "0분", "-1", "721", "1:75", "1 30", "inf", "nan", "٣", String(repeating: "9", count: 400)] {
+        expect("parseMinutes_잘못된입력_nil \(text)", parseMinutes(text), nil)
+    }
+    for (sec, want) in [(10800, "3시간 남음"), (10799.2, "3시간 남음"), (5400, "1시간 30분 남음"), (2700, "45분 남음"), (20, "1분 남음")] as [(Double, String)] {
+        expect("remainingText_올림 \(sec)", remainingText(seconds: sec), want)
+    }
+    func day(_ d: Int, _ h: Int, _ m: Int) -> Date { Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h, minute: m))! }
+    for (d, want) in [(day(26, 18, 4), "18:04까지"), (day(27, 12, 17), "내일 12:17까지"), (day(28, 12, 17), "12월 28일 12:17까지")] {
+        expect("endText_날짜경계_표현", endText(d, now: day(26, 15, 4)), want)
     }
     print(fails.isEmpty ? "PASS" : "FAIL\n" + fails.joined(separator: "\n")); exit(fails.isEmpty ? 0 : 1)
 }
