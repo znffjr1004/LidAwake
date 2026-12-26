@@ -199,6 +199,7 @@ func showHUD(_ text: String, symbol: String, seconds: Double = 1.8, extend: Bool
     panel.level = .statusBar
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]   // 어느 Space·전체 화면 앱 위에서도 보이게
     panel.hidesOnDeactivate = false
+    panel.worksWhenModal = true   // "시간 지정…" 입력창이 열려 있어도 버튼이 눌리게
     panel.ignoresMouseEvents = !extend
     panel.isOpaque = false
     panel.backgroundColor = .clear
@@ -230,6 +231,7 @@ final class DurationPrompt: NSObject, NSTextFieldDelegate {
         alert.messageText = "얼마 동안 잠들지 않게 할까요?"
         alert.informativeText = "숫자만 쓰면 시간 단위입니다."
         alert.addButton(withTitle: "켜기"); alert.addButton(withTitle: "취소")
+        alert.buttons[1].keyEquivalent = "\u{1b}"   // NSAlert 는 제목이 "Cancel" 일 때만 Escape 를 연결한다
         field.placeholderString = "3"
         field.setAccessibilityLabel("시간")
         field.delegate = self
@@ -303,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let power = IOPSNotificationCreateRunLoopSource({ _ in delegate.powerChanged() }, nil).takeRetainedValue()
         CFRunLoopAddSource(CFRunLoopGetMain(), power, .commonModes)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [self] _ in refresh() }   // 아이콘 설명의 "내일" 을 갱신
         refresh()   // 실행만으로는 켜지지 않는다.
     }
 
@@ -396,9 +399,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return t
     }
 
-    /// 메뉴 머리글·도움말·VoiceOver 가 함께 쓰는 상태 문장.
-    var status: String {
-        let time = deadline.map { "\(endText($0)) · \(remainingText(seconds: $0.timeIntervalSinceNow))" } ?? ""
+    /// 상태 문장. 남은 시간은 볼 때마다 새로 쓰는 메뉴에만 넣는다 — 아이콘 설명에 넣으면 시간이 지나도 그대로 남는다.
+    func status(remaining: Bool) -> String {
+        let time = deadline.map { endText($0) + (remaining ? " · " + remainingText(seconds: $0.timeIntervalSinceNow) : "") } ?? ""
         switch (isOn, lidFailed) {
         case (true, false): return "켜짐: \(time)"
         case (true, true): return "켜짐: \(time) · 덮개를 닫으면 잠듭니다"
@@ -408,13 +411,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func refresh() {
-        header.title = status
+        header.title = status(remaining: true)
+        let brief = "LidAwake \(status(remaining: false))"
         toggle.title = isOn ? "끄기" : "켜기 (\(durationText(seconds: defaultMinutes * 60)))"
         retry.isHidden = !lidFailed
         extend.isHidden = !isOn
         screenOff.title = isOn ? "지금 화면 끄기" : "켜고 지금 화면 끄기"
-        item.button?.image = NSImage(systemSymbolName: lidFailed ? warnSymbol : isOn ? onSymbol : offSymbol, accessibilityDescription: "LidAwake \(status)")
-        item.button?.toolTip = "LidAwake \(status)"
+        item.button?.image = NSImage(systemSymbolName: lidFailed ? warnSymbol : isOn ? onSymbol : offSymbol, accessibilityDescription: brief)
+        item.button?.toolTip = brief
     }
 
     @objc func toggleTapped() { isOn ? turnOff() : turnOn(minutes: defaultMinutes) }
