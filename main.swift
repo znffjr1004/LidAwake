@@ -1,15 +1,16 @@
 // LidAwake — 켜짐(☀︎)이면 뚜껑을 닫아도 Mac 이 잠들지 않는다 (pmset disablesleep + IOPM assertion).
 // 뚜껑 절전 해제는 root 가 필요: /etc/sudoers.d/lidawake 에 NOPASSWD 규칙이 있으면 프롬프트 없이, 없으면 관리자 암호 창.
 // 끄거나 종료하면 기본 절전으로 복원. (ponytail: 앱이 강제 종료되면 disablesleep 1 이 남는다 → `sudo pmset -a disablesleep 0`)
-// 상태가 바뀌는 경로는 셋뿐: 메뉴(토글·시간 지정)/재열기(더블클릭) 토글, URL, 타이머 만료. 화면을 강제로 끄는 건 덮개 닫힘과 "지금 화면 끄기" 메뉴뿐.
+// 상태가 바뀌는 경로는 넷뿐: 메뉴(토글·시간 지정)/재열기(더블클릭) 토글, URL, 타이머 만료, 배터리 10% 이하. 화면을 강제로 끄는 건 덮개 닫힘과 "지금 화면 끄기" 메뉴뿐.
 // 메뉴 "시간 지정…" 으로 켜면 입력한 시간만큼, 그 밖에는 어떤 경로로 켜든 기본 24시간 세션이며, URL(on) 이 올 때마다 마감이 다시 24시간 뒤로 밀린다 (이미 켜진 상태의 연장은 HUD 없이 조용히).
 // 시스템 절전만 막는다 — 화면 절전·화면 보호기 차단은 Notchy 의 "깨어있게" 가 맡는다. 덮개가 닫히면 화면을 끈다(패널이 닫힌 채 켜져 있지 않게).
 // 덮개 변화는 IOPMrootDomain 의 IOKit 관심 알림으로 받는다 — 폴링 없음.
-// URL: lidawake://on?minutes=N → N분 뒤 자동 꺼짐 (minutes 없음·0 이하·숫자 아님 → 기본 1440분), lidawake://off → 즉시 끔, lidawake://toggle → 메뉴의 "잠들지 않기" 와 같은 토글 (앱이 꺼져 있으면 실행하며 켠다).
+// URL: lidawake://on?minutes=N → N분 뒤 자동 꺼짐 (minutes 없음·0 이하·숫자 아님·inf → 기본 1440분, 최대 43200분), lidawake://off → 즉시 끔, lidawake://toggle → 메뉴의 "잠들지 않기" 와 같은 토글 (앱이 꺼져 있으면 실행하며 켠다).
 // 마감은 UserDefaults "deadline"(epoch 초) 로 노출: `defaults read local.roamer.LidAwake deadline`
-// 배터리에서도 켜진다 — 소진으로 강제 종료되면 disablesleep 1 이 남는다 (3행의 복구 명령).
+// 배터리에서도 켜지지만 10% 이하가 되면 꺼진다. 이미 10% 이하일 때 사용자가 켠 세션은 유지한다 — 방전으로 강제 종료되면 disablesleep 1 이 남는다 (3행의 복구 명령).
 // 실행 시 disablesleep 이 1로 남아 있으면(이전 강제 종료 잔재) 0으로 되돌린다.
-// CLI: `--check` assertion 자체 검증 (PASS/FAIL), `--idle` 마지막 입력 후 경과 초, `--lid` 덮개 상태(closed/open), `--power` 전원(ac/battery).
+// 뚜껑 절전 설정이 실패하거나 실제 값과 다르면 경고 아이콘과 "뚜껑 절전 다시 설정" 메뉴를 보인다.
+// CLI: `--check` assertion 자체 검증, `--selftest` 순수 함수 검증 (PASS/FAIL), `--idle` 마지막 입력 후 경과 초, `--lid` 덮개 상태(closed/open), `--power` 전원(ac/battery).
 // 로그: ~/Library/Logs/LidAwake.log (켜짐/꺼짐/덮개 전이).
 import Cocoa
 import IOKit
@@ -18,22 +19,50 @@ import IOKit.ps
 
 let defaults = UserDefaults.standard
 let defaultMinutes: Double = 1440   // 시간을 지정하지 않았을 때의 세션 길이 (24시간)
+let maxMinutes: Double = 43200   // 세션 최대 길이 (30일)
+let lowBattery = 10   // 이 잔량(%) 이하면 끈다
 var assertionID: IOPMAssertionID = 0
 var isOn: Bool { assertionID != 0 }
 
-/// 덮개가 닫혀 있는가 (IOPMrootDomain AppleClamshellState).
-func lidClosed() -> Bool {
+/// 양수가 아니거나 유한하지 않으면 기본값, 너무 길면 상한.
+func clampMinutes(_ m: Double) -> Double { m.isFinite && m > 0 ? min(m, maxMinutes) : defaultMinutes }
+
+/// 배터리 때문에 꺼야 하는가. forced 는 이미 잔량이 낮을 때 사용자가 켠 세션.
+func shouldStopForBattery(percent: Int?, onBattery: Bool, forced: Bool) -> Bool {
+    guard let percent else { return false }
+    return onBattery && !forced && percent <= lowBattery
+}
+
+func rootDomainFlag(_ key: String) -> Bool {
     let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
     guard svc != 0 else { return false }
     defer { IOObjectRelease(svc) }
-    return (IORegistryEntryCreateCFProperty(svc, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
+    return (IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
 }
+
+/// 덮개가 닫혀 있는가.
+func lidClosed() -> Bool { rootDomainFlag("AppleClamshellState") }
+
+/// `pmset disablesleep` 의 실제 값.
+func sleepDisabled() -> Bool { rootDomainFlag("SleepDisabled") }
 
 /// 배터리로 구동 중인가.
 func onBattery() -> Bool {
     let snap = IOPSCopyPowerSourcesInfo().takeRetainedValue()
     let type = IOPSGetProvidingPowerSourceType(snap)?.takeUnretainedValue() as String? ?? ""
     return type != kIOPMACPowerKey
+}
+
+/// 내장 배터리 잔량(%). 배터리가 없으면 nil.
+func batteryPercent() -> Int? {
+    let snap = IOPSCopyPowerSourcesInfo().takeRetainedValue()
+    for ps in IOPSCopyPowerSourcesList(snap).takeRetainedValue() as [CFTypeRef] {
+        guard let d = IOPSGetPowerSourceDescription(snap, ps)?.takeUnretainedValue() as? [String: Any],
+              d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              let now = d[kIOPSCurrentCapacityKey] as? Int, let full = d[kIOPSMaxCapacityKey] as? Int, full > 0 else { continue }
+        return now * 100 / full
+    }
+    return nil
 }
 
 /// IOPMrootDomain 알림을 구독한다. 어떤 메시지든 오면 onChange 를 호출하고, 실제 변화 여부는 호출부가 lidClosed() 로 판정한다
@@ -130,9 +159,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let toggle = NSMenuItem(title: "", action: #selector(toggleTapped), keyEquivalent: "")
     let custom = NSMenuItem(title: "시간 지정…", action: #selector(customTapped), keyEquivalent: "")
+    let retry = NSMenuItem(title: "뚜껑 절전 다시 설정", action: #selector(retryTapped), keyEquivalent: "")
     let screenOff = NSMenuItem(title: "", action: #selector(screenOffTapped), keyEquivalent: "")
     var deadline: Date?
     var expiry: Timer?
+    var lidFailed = false   // 뚜껑 절전 설정이 isOn 과 어긋남
+    var forced = false      // 잔량이 이미 낮을 때 사용자가 켠 세션
     var lidWasClosed = lidClosed()
     var lidWatcher: LidWatcher?
 
@@ -145,9 +177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         toggle.target = self
+        retry.target = self
         custom.target = self
         screenOff.target = self
         menu.addItem(toggle)
+        menu.addItem(retry)
         menu.addItem(custom)
         menu.addItem(screenOff)
         menu.addItem(.separator())
@@ -155,9 +189,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         if !isOn { defaults.removeObject(forKey: "deadline") }   // 이전 실행의 잔재 (URL 로 실행돼 이미 켜졌으면 방금 쓴 마감이다)
         log("launch lidClosed=\(lidClosed()) onBattery=\(onBattery())")
-        if !isOn && pmset(["-g"]).contains("SleepDisabled\t\t1") {   // URL 로 실행되면 handleURL 이 먼저 켜 둔다 — 그 설정은 잔재가 아니다
-             setLidSleepDisabled(false); log("launch reset disablesleep") }
+        if !isOn && sleepDisabled() {   // URL 로 실행되면 handleURL 이 먼저 켜 둔다 — 그 설정은 잔재가 아니다
+            lidFailed = !setLidSleepDisabled(false); log("launch reset disablesleep lid=\(!lidFailed)")
+        }
         lidWatcher = LidWatcher { [self] in lidChanged() }
+        let power = IOPSNotificationCreateRunLoopSource({ _ in delegate.powerChanged() }, nil).takeRetainedValue()
+        CFRunLoopAddSource(CFRunLoopGetMain(), power, .commonModes)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         refresh()   // 실행만으로는 켜지지 않는다.
     }
 
@@ -170,13 +208,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isOn && closed { pmset(["displaysleepnow"]) }
     }
 
-    /// 실행 중에 Finder 에서 다시 열면(더블클릭) 무기한 토글.
+    /// 전원 상태가 바뀔 때만 불린다 (폴링 없음).
+    func powerChanged() {
+        let percent = batteryPercent(), battery = onBattery()
+        if !battery || (percent ?? 100) > lowBattery { forced = false }
+        if isOn && shouldStopForBattery(percent: percent, onBattery: battery, forced: forced) { turnOff(reason: "배터리 \(percent ?? 0)%") }
+    }
+
+    /// 잠든 동안에는 타이머가 멈추므로 깨어날 때 마감을 다시 본다.
+    @objc func didWake() { if isOn, let d = deadline, d <= Date() { turnOff(reason: "세션 만료") } }
+
+    /// 실행 중에 Finder 에서 다시 열면(더블클릭) 토글.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         isOn ? turnOff() : turnOn(minutes: defaultMinutes)
         return false
     }
 
-    func menuWillOpen(_ menu: NSMenu) { refresh() }
+    func menuWillOpen(_ menu: NSMenu) { lidFailed = sleepDisabled() != isOn; refresh() }
 
     @objc func handleURL(_ event: NSAppleEventDescriptor, with reply: NSAppleEventDescriptor) {
         guard let s = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
@@ -186,28 +234,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "toggle": isOn ? turnOff() : turnOn(minutes: defaultMinutes)
         case "on":
             let m = url.queryItems?.first { $0.name == "minutes" }?.value.flatMap(Double.init) ?? 0
-            turnOn(minutes: m > 0 ? m : defaultMinutes)
+            turnOn(minutes: m)
         default: break
         }
     }
 
     func turnOn(minutes: Double) {
-        let wasOn = isOn
-        var lid = true
-        if !wasOn { setOn(true); lid = setLidSleepDisabled(true); if lidClosed() { pmset(["displaysleepnow"]) } }
-        log("on minutes=\(minutes) lidClosed=\(lidClosed()) lid=\(lid)")
+        let minutes = clampMinutes(minutes), start = Date(), wasOn = isOn
+        forced = shouldStopForBattery(percent: batteryPercent(), onBattery: onBattery(), forced: false)
+        if !wasOn { setOn(true) }
+        if !wasOn || lidFailed { lidFailed = !setLidSleepDisabled(true) }
+        if !wasOn && lidClosed() { pmset(["displaysleepnow"]) }
+        log("on minutes=\(minutes) lidClosed=\(lidClosed()) lid=\(!lidFailed) took=\(ms(since: start))")
         setDeadline(Date().addingTimeInterval(minutes * 60))
         refresh()
-        if !wasOn { showHUD(lid ? "☀︎ LidAwake 켜짐 · \(remainingText())" : "☀︎ 켜짐 · 뚜껑 절전은 못 막음 (권한 실패)") }   // 이미 켜진 세션의 연장(훅 URL)은 HUD 없이 조용히
+        if !wasOn { showHUD(!lidFailed ? "☀︎ LidAwake 켜짐 · \(remainingText())" : "☀︎ 켜짐 · 뚜껑 절전은 못 막음 (권한 실패)") }   // 이미 켜진 세션의 연장(훅 URL)은 HUD 없이 조용히
     }
 
     func turnOff(reason: String = "기본 절전") {
-        log("off reason=\(reason)")
+        let start = Date()
         setOn(false)
-        setLidSleepDisabled(false)
+        lidFailed = !setLidSleepDisabled(false)
+        log("off reason=\(reason) lid=\(!lidFailed) took=\(ms(since: start))")
         setDeadline(nil)
         refresh()
-        showHUD("☾ LidAwake 꺼짐 · \(reason)")
+        showHUD(lidFailed ? "꺼졌지만 뚜껑 절전 복원 실패" : "☾ LidAwake 꺼짐 · \(reason)")
+    }
+
+    func ms(since start: Date) -> Int { Int(Date().timeIntervalSince(start) * 1000) }
+
+    @objc func retryTapped() {
+        lidFailed = !setLidSleepDisabled(isOn)
+        log("retry lid=\(!lidFailed)")
+        refresh()
+        showHUD(lidFailed ? "뚜껑 절전 설정 실패 (권한 필요)" : "뚜껑 절전 설정 완료")
     }
 
     func setDeadline(_ d: Date?) {
@@ -229,8 +289,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggle.state = isOn ? .on : .off
         toggle.title = isOn ? "켜짐 · \(remainingText())" : "잠들지 않기"
         screenOff.title = isOn ? "지금 화면 끄기" : "잠들지 않기 (지금 화면 끄기)"
-        item.button?.image = NSImage(systemSymbolName: isOn ? "sun.max.fill" : "moon.zzz.fill", accessibilityDescription: "LidAwake")
-        item.button?.toolTip = isOn ? "LidAwake: 켜짐 · \(remainingText())" : "LidAwake: 꺼짐 (기본 절전)"
+        retry.isHidden = !lidFailed
+        let symbol = lidFailed ? "exclamationmark.triangle.fill" : isOn ? "sun.max.fill" : "moon.zzz.fill"
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "LidAwake")
+        let state = isOn ? "켜짐 · \(remainingText())" : "꺼짐"
+        let detail = lidFailed ? (isOn ? " · 덮개를 닫으면 잠듭니다" : " · 덮개를 닫아도 잠들지 않습니다") : isOn ? "" : " (기본 절전)"
+        item.button?.toolTip = "LidAwake: \(state)\(detail)"
     }
 
     @objc func toggleTapped() { isOn ? turnOff() : turnOn(minutes: defaultMinutes) }
@@ -262,12 +326,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 종료 시 뚜껑 절전 복원 (assertion 은 프로세스 종료로 자동 해제).
-    func applicationWillTerminate(_ n: Notification) { if isOn { setLidSleepDisabled(false) } }
+    func applicationWillTerminate(_ n: Notification) {
+        if isOn || lidFailed { setLidSleepDisabled(false) }
+        defaults.removeObject(forKey: "deadline")
+    }
 }
 
 if CommandLine.arguments.contains("--lid") { print(lidClosed() ? "closed" : "open"); exit(0) }
 if CommandLine.arguments.contains("--power") { print(onBattery() ? "battery" : "ac"); exit(0) }
 if CommandLine.arguments.contains("--idle") { print(hidIdleSeconds().map { String(format: "%.1f", $0) } ?? "nil"); exit(0) }
+if CommandLine.arguments.contains("--selftest") {
+    var fails: [String] = []
+    func expect<T: Equatable>(_ name: String, _ got: T, _ want: T) { if got != want { fails.append("\(name): \(got) != \(want)") } }
+    for (m, want) in [(.infinity, 1440), (.nan, 1440), (0, 1440), (-5, 1440), (999_999, 43200), (5, 5)] as [(Double, Double)] {
+        expect("clampMinutes_비정상값_기본또는상한 \(m)", clampMinutes(m), want)
+    }
+    for (p, battery, forced, want) in [(10, true, false, true), (11, true, false, false), (10, false, false, false), (5, true, true, false), (nil, true, false, false)] as [(Int?, Bool, Bool, Bool)] {
+        expect("shouldStopForBattery_경계 \(String(describing: p))", shouldStopForBattery(percent: p, onBattery: battery, forced: forced), want)
+    }
+    print(fails.isEmpty ? "PASS" : "FAIL\n" + fails.joined(separator: "\n")); exit(fails.isEmpty ? 0 : 1)
+}
 if CommandLine.arguments.contains("--check") {
     let me = "pid \(getpid())("   // 다른 LidAwake 인스턴스와 구분
     setOn(true);  let a = isOn && pmset(["-g", "assertions"]).contains(me)
