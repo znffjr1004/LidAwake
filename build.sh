@@ -25,6 +25,7 @@ fi
 start() { if [ "$M" -gt 0 ]; then open -a "$DEST" "$SCHEME://on?minutes=$M"; else open "$DEST"; fi; }
 if [ -d "$DEST" ] && ! mv "$DEST" "$PREV"; then start; exit 1; fi   # 옮기지 못하면 이전 앱을 다시 켠다
 if ditto "$APP" "$DEST" && start && sleep 3 && pgrep -x $NAME >/dev/null; then
+  rm -rf "$PREV"
   echo "installed: $DEST (이어서 켠 시간: ${M}분)"
 else
   echo "새 앱이 실행되지 않아 이전 앱으로 되돌린다" >&2
