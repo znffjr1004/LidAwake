@@ -155,6 +155,9 @@ func setLidSleepDisabled(_ disabled: Bool) -> Bool {
     return run("/usr/bin/osascript", ["-e", script]).status == 0
 }
 
+/// 권한 명령은 100ms 넘게 걸리고 암호 창이 뜰 수도 있어 메인 스레드 밖에서 돌린다. 직렬이라 켜기·끄기 순서가 바뀌지 않는다.
+let privileged = DispatchQueue(label: "pmset")
+
 /// 마지막 키/마우스 입력 후 경과 초. 못 읽으면 nil.
 func hidIdleSeconds() -> Double? {
     let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
@@ -273,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var warning: Timer?
     var lidFailed = false   // 뚜껑 절전 설정이 isOn 과 어긋남
     var forced = false      // 잔량이 이미 낮을 때 사용자가 켠 세션
+    var pending = 0         // 아직 끝나지 않은 권한 명령 수
     var lidWasClosed = lidClosed()
     var lidWatcher: LidWatcher?
 
@@ -299,7 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !isOn { defaults.removeObject(forKey: "deadline") }   // 이전 실행의 잔재 (URL 로 실행돼 이미 켜졌으면 방금 쓴 마감이다)
         log("launch lidClosed=\(lidClosed()) onBattery=\(onBattery())")
         if !isOn && sleepDisabled() {   // URL 로 실행되면 handleURL 이 먼저 켜 둔다 — 그 설정은 잔재가 아니다
-            lidFailed = !setLidSleepDisabled(false); log("launch reset disablesleep lid=\(!lidFailed)")
+            syncLid("launch reset disablesleep") {}
         }
         lidWatcher = LidWatcher { [self] in lidChanged() }
         let power = IOPSNotificationCreateRunLoopSource({ _ in delegate.powerChanged() }, nil).takeRetainedValue()
@@ -334,7 +338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
-    func menuWillOpen(_ menu: NSMenu) { lidFailed = sleepDisabled() != isOn; refresh() }
+    func menuWillOpen(_ menu: NSMenu) {
+        if pending == 0 { lidFailed = sleepDisabled() != isOn }
+        refresh()
+    }
 
     @objc func handleURL(_ event: NSAppleEventDescriptor, with reply: NSAppleEventDescriptor) {
         guard let s = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
@@ -349,35 +356,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func turnOn(minutes: Double) {
-        let minutes = clampMinutes(minutes), start = Date(), wasOn = isOn
+    /// 뚜껑 절전을 isOn 에 맞추고, 끝나면 메인 스레드에서 결과를 반영한 뒤 done 을 부른다.
+    /// 그사이 상태가 다시 바뀌었으면 결과를 버린다 — 뒤따르는 명령이 최종 상태를 정하고 알린다.
+    func syncLid(_ event: String, done: @escaping () -> Void) {
+        let on = isOn, start = Date()
+        pending += 1
+        privileged.async {
+            let ok = setLidSleepDisabled(on)
+            DispatchQueue.main.async { [self] in
+                pending -= 1
+                log("\(event) lid=\(ok) took=\(Int(Date().timeIntervalSince(start) * 1000))")
+                guard on == isOn else { return }
+                lidFailed = !ok
+                refresh()
+                done()
+            }
+        }
+    }
+
+    /// 이미 켜져 있으면 마감만 다시 잡는다. notify 가 false 면 그때는 알리지 않는다 (훅 URL 의 연장은 조용히).
+    func turnOn(minutes: Double, notify: Bool = false) {
+        let minutes = clampMinutes(minutes), wasOn = isOn
         forced = shouldStopForBattery(percent: batteryPercent(), onBattery: onBattery(), forced: false)
         if !wasOn { setOn(true) }
-        if !wasOn || lidFailed { lidFailed = !setLidSleepDisabled(true) }
-        if !wasOn && lidClosed() { pmset(["displaysleepnow"]) }
-        log("on minutes=\(minutes) lidClosed=\(lidClosed()) lid=\(!lidFailed) took=\(ms(since: start))")
         setDeadline(Date().addingTimeInterval(minutes * 60))
+        let event = "on minutes=\(minutes) lidClosed=\(lidClosed())"
+        let done = { [self] in
+            guard !wasOn || notify, let d = deadline else { return }
+            showHUD("\(wasOn ? "시간 변경" : "켜짐") · \(endText(d))\(lidFailed ? " · 덮개를 닫으면 잠듭니다" : "")", symbol: lidFailed ? warnSymbol : onSymbol)
+        }
+        if !wasOn || lidFailed {
+            syncLid(event, done: done)
+            if !wasOn && lidClosed() { privileged.async { pmset(["displaysleepnow"]) } }
+        } else { log("\(event) lid=true"); done() }
         refresh()
-        if !wasOn { showHUD(lidFailed ? "켜졌지만 덮개를 닫으면 잠듭니다 (권한 실패)" : "켜짐 · \(endText(deadline!))", symbol: lidFailed ? warnSymbol : onSymbol) }   // 이미 켜진 세션의 연장(훅 URL)은 HUD 없이 조용히
     }
 
     func turnOff(reason: String = "기본 절전") {
-        let start = Date()
         setOn(false)
-        lidFailed = !setLidSleepDisabled(false)
-        log("off reason=\(reason) lid=\(!lidFailed) took=\(ms(since: start))")
         setDeadline(nil)
+        syncLid("off reason=\(reason)") { [self] in
+            showHUD(lidFailed ? "꺼졌지만 덮개 절전 복원 실패" : "꺼짐 · \(reason)", symbol: lidFailed ? warnSymbol : offSymbol)
+        }
         refresh()
-        showHUD(lidFailed ? "꺼졌지만 덮개 절전 복원 실패" : "꺼짐 · \(reason)", symbol: lidFailed ? warnSymbol : offSymbol)
     }
 
-    func ms(since start: Date) -> Int { Int(Date().timeIntervalSince(start) * 1000) }
-
     @objc func retryTapped() {
-        lidFailed = !setLidSleepDisabled(isOn)
-        log("retry lid=\(!lidFailed)")
-        refresh()
-        showHUD(lidFailed ? "덮개 절전 설정 실패 (권한 필요)" : "덮개 절전 설정 완료", symbol: lidFailed ? warnSymbol : isOn ? onSymbol : offSymbol)
+        syncLid("retry") { [self] in
+            showHUD(lidFailed ? "덮개 절전 설정 실패 (권한 필요)" : "덮개 절전 설정 완료", symbol: lidFailed ? warnSymbol : isOn ? onSymbol : offSymbol)
+        }
     }
 
     func setDeadline(_ d: Date?) {
@@ -423,16 +450,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleTapped() { isOn ? turnOff() : turnOn(minutes: defaultMinutes) }
 
-    /// 지금부터 그만큼 켠다. 이미 켜져 있으면 마감만 다시 잡고 알린다.
-    func setTime(minutes: Double) {
-        let wasOn = isOn
-        turnOn(minutes: minutes)
-        if wasOn { showHUD("시간 변경 · \(endText(deadline!))\(lidFailed ? " · 덮개를 닫으면 잠듭니다" : "")", symbol: lidFailed ? warnSymbol : onSymbol) }
-    }
-
-    @objc func presetTapped(_ sender: NSMenuItem) { setTime(minutes: Double(sender.tag)) }
-    @objc func customTapped() { if let m = DurationPrompt().run() { setTime(minutes: m) } }
-    @objc func extendTapped() { if isOn, let d = deadline { setTime(minutes: d.timeIntervalSinceNow / 60 + 60) } }
+    @objc func presetTapped(_ sender: NSMenuItem) { turnOn(minutes: Double(sender.tag), notify: true) }
+    @objc func customTapped() { if let m = DurationPrompt().run() { turnOn(minutes: m, notify: true) } }
+    @objc func extendTapped() { if isOn, let d = deadline { turnOn(minutes: d.timeIntervalSinceNow / 60 + 60, notify: true) } }
 
     /// 꺼져 있으면 켜고, 잠시 뒤 화면만 끈다 — 시스템은 깨어 있고 입력이 오면 화면은 다시 켜진다.
     @objc func screenOffTapped() {
@@ -443,7 +463,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 종료 시 뚜껑 절전 복원 (assertion 은 프로세스 종료로 자동 해제).
     func applicationWillTerminate(_ n: Notification) {
-        if isOn || lidFailed { setLidSleepDisabled(false) }
+        privileged.sync {}   // 진행 중인 켜기·끄기가 끝난 뒤에 복원한다
+        if isOn || sleepDisabled() { setLidSleepDisabled(false) }
         defaults.removeObject(forKey: "deadline")
     }
 }
